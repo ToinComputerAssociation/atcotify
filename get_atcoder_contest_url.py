@@ -1,5 +1,6 @@
 import datetime
 
+
 def get_atcoder_contest_url():
     # 基準日時
     base_datetime = datetime.datetime(2024, 6, 15, 22, 40, 0)

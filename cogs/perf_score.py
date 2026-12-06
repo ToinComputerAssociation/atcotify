@@ -5,7 +5,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-
 NUMBER_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
 
 

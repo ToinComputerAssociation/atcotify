@@ -1,16 +1,16 @@
 import asyncio
-import datetime # Ensure this is imported
+import datetime  # Ensure this is imported
 import os
-import traceback
 import random
+import traceback
 
 import aiohttp
+import discord  # Added for Embed
 import yaml
+from discord import app_commands  # Added for slash command
+
 # from bs4 import BeautifulSoup # Removed
 from discord.ext import commands, tasks
-from discord import app_commands # Added for slash command
-import discord # Added for Embed
-from env.config import Config
 
 CONTESTS_FILE = "asset/contests.yaml"
 # ATCODER_CONTESTS_URL = "https://atcoder.jp/contests/" # Removed
@@ -31,7 +31,7 @@ class ContestData(commands.Cog):
 
     def load_contests(self) -> list[dict]:
         if os.path.exists(CONTESTS_FILE):
-            with open(CONTESTS_FILE, "r", encoding="utf-8") as f:
+            with open(CONTESTS_FILE, encoding="utf-8") as f:
                 contests_yaml = yaml.safe_load(f)
                 return contests_yaml if contests_yaml is not None else []
         return []
@@ -122,7 +122,8 @@ class ContestData(commands.Cog):
                             "type": contest_type,
                             "url": item.get("url", ""),
                             "rated_range": item.get("rated_range", ""),
-                            "threads_created": False,
+                            # 配信済み状態は cogs.delivery_state が別に保持する。
+                            # ここにフラグを持たせると、24時間ごとの更新で初期化されてしまう。
                         }
                     )
                 except Exception as e:

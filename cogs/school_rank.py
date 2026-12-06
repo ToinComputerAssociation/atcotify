@@ -1,10 +1,12 @@
-from dataclasses import dataclass
+import asyncio
 import hashlib
+import threading
+import time
+import zipfile
+from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
-import time
 from typing import Any
-import zipfile
 
 import discord
 import pandas as pd
@@ -15,13 +17,13 @@ from discord.ext import commands, tasks
 from PIL import Image, ImageDraw, ImageFont
 
 import calculate_hash
-from cogs.permission_checks import can_manage_school_settings
+from cogs.permission_checks import can_manage_bot_settings
 from cogs.school_settings import (
-    DEFAULT_SCHOOL_NAME,
     DEFAULT_SCHOOL_TYPE,
+    SCHOOL_NOT_SET_MESSAGE,
     format_school_label,
-    get_school_name_for_guild,
-    get_school_type_for_guild,
+    get_school_for_guild,
+    infer_school_type,
     iter_guild_settings,
     normalize_school_type,
     set_channel_id_for_guild,
@@ -40,7 +42,6 @@ with open("asset/school_abbreviations.yaml", encoding="utf-8") as f:
 
 HTML_DIR = Path("html")
 SCHOOL_RANK_FILE = Path("asset/school_rank.yaml")
-LEGACY_TSUKUBA_RANK_FILE = Path("asset/tsukuba_rank.yaml")
 AJL_RANKING_BASE_URL = f"https://img.atcoder.jp/ajl{YEAR}{{}}/school_rankings_grades_{{}}_{{}}.html"
 AJL_PERSONAL_RANKING_BASE_URL = (
     f"https://img.atcoder.jp/ajl{YEAR}{{}}/grade_{{}}_rankings_{{}}_{{}}.html"
@@ -107,17 +108,92 @@ class ContributorScore:
     rating: int | None = None
 
 
+def school_key(school_name: str) -> str:
+    """略称辞書を引くための共通キー（部門接尾辞を除いた語幹）。"""
+    name = school_name.strip()
+    if name.endswith("高等学校附属中学校"):
+        return name[:-9]
+    if name.endswith("中学校"):
+        return name[:-3]
+    if name.endswith("高等学校"):
+        return name[:-4]
+    if name.endswith("高等専門学校"):
+        return name[:-6]
+    return name
+
+
+# 設置者を落としても県がすぐ分かる残りの名前（県庁所在地や全国的に
+# 知られた地名）。県名・市名を含むものは別途判定する。ここにない
+# 学校固有の名前や地元だけの地名は、落とすと県が分からなくなるので
+# 設置者を残す。
+FAMOUS_PLACE_REMAINDERS = frozenset(
+    {
+        "前橋南", "宇都宮工業", "浜松工業", "浜松西", "別府翔青", "春日部",
+        "厚木", "茨木", "佐野", "多治見工業", "佐倉", "加茂川", "王子桜",
+        "両国", "大島", "新宿山吹",
+    }
+)
+
+
+def _school_name_part(name: str) -> str:
+    """学校種別の接尾辞を除いた、学校名の本体部分を返す。"""
+    for suffix in ("高等学校附属中学校", "高等専門学校", "中等教育学校", "高等学校", "中学校"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def normalize_school_name(school_name: str) -> str:
+    """設置者 prefix（県立・市立・学校法人など）を落とした名前にする。
+
+    辞書漏れの学校をルール変換するときの前処理。辞書にある学校には使わない。
+    県立などを落とすのは、残りの名前に県名・市名が含まれるか、残りが
+    見てすぐ県の分かる有名な地名のときだけ。それ以外（学校固有の名前や
+    地元だけの地名）は、落とすと県が分からなくなるので設置者を残す。
+    """
+    name = school_name.strip()
+    if name.startswith("学校法人"):
+        rest = name[len("学校法人"):]
+        # 法人名と学校名が同じ語を繰り返す形（茗溪学園茗溪学園…）は1つにする
+        name = rest
+        for unit_len in range(1, len(rest) // 2 + 1):
+            unit = rest[:unit_len]
+            if rest.startswith(unit * 2):
+                name = rest[unit_len:]
+                break
+    for marker in ("県立", "府立", "都立", "道立", "市立", "区立"):
+        idx = name.find(marker)
+        if 0 < idx <= 8:
+            stripped = name[idx + len(marker):]
+            # 落とした結果が接尾辞だけになる場合は落とさない（静岡市立高等学校など）
+            if stripped in ("", "中学校", "高等学校", "高等専門学校"):
+                return name
+            region = name[:idx]
+            part = _school_name_part(stripped)
+            # 残りに県名・市名が含まれていれば落とす（富山県立富山中部→富山中部）
+            if region and region in part:
+                return stripped
+            # 残りが見てすぐ県の分かる有名な地名なら落とす
+            if part in FAMOUS_PLACE_REMAINDERS:
+                return stripped
+            return name
+    return name
+
+
 def abbreviate_school_name(school_name: Any) -> Any:
     if isinstance(school_name, str):
-        for full_name, abbreviation in school_abbreviations.items():
-            if str(full_name).strip() == school_name.strip():
-                return abbreviation
-        if school_name.endswith("高等専門学校"):
-            return school_name[:-6] + "高専"
-        if school_name.endswith("高等学校"):
-            return school_name[:-4] + "高校"
-        if school_name.endswith("中学校"):
-            return school_name[:-3]
+        abbreviation = school_abbreviations.get(school_key(school_name))
+        if isinstance(abbreviation, str) and abbreviation.strip():
+            return abbreviation
+        name = normalize_school_name(school_name)
+        if name.endswith("高等学校附属中学校"):
+            return name[:-9] + "中学"
+        if name.endswith("高等専門学校"):
+            return name[:-6] + "高専"
+        if name.endswith("高等学校"):
+            return name[:-4] + "高校"
+        if name.endswith("中学校"):
+            return name[:-3] + "中学"
     return school_name
 
 
@@ -126,10 +202,6 @@ def school_search_texts(school_name: str) -> set[str]:
     abbreviated = abbreviate_school_name(school_name)
     if isinstance(abbreviated, str):
         texts.add(abbreviated.strip())
-
-    for full_name, abbreviation in school_abbreviations.items():
-        if str(full_name).strip() == school_name:
-            texts.add(str(abbreviation).strip())
 
     return {text for text in texts if text}
 
@@ -174,19 +246,12 @@ def load_school_rank_history() -> dict[str, Any]:
     if SCHOOL_RANK_FILE.exists():
         with SCHOOL_RANK_FILE.open("r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    elif LEGACY_TSUKUBA_RANK_FILE.exists():
-        with LEGACY_TSUKUBA_RANK_FILE.open("r", encoding="utf-8") as f:
-            legacy_data = yaml.safe_load(f) or {}
-        data = {school_history_key(DEFAULT_SCHOOL_NAME, DEFAULT_SCHOOL_TYPE): legacy_data}
     else:
         data = {}
 
-    if all(contest_type in data for contest_type in CONTEST_TYPES):
-        data = {school_history_key(DEFAULT_SCHOOL_NAME, DEFAULT_SCHOOL_TYPE): data}
     for key in list(data.keys()):
         if ":" not in str(key) and isinstance(data[key], dict):
             data[school_history_key(str(key), DEFAULT_SCHOOL_TYPE)] = data.pop(key)
-    ensure_school_rank_history(data, DEFAULT_SCHOOL_NAME, DEFAULT_SCHOOL_TYPE)
     return data
 
 
@@ -264,6 +329,7 @@ def fetch_school_rank_tables(
         df = pd.read_html(StringIO(response.text), encoding="utf-8")[0]
         frames[contest_type] = df[df["学校名"] != "学校名"]
 
+    update_school_names_cache(school_type, frames)
     return frames, html_changed
 
 
@@ -339,6 +405,127 @@ def find_matching_schools(
                     partial_matches.append(school_key)
 
     return exact_matches or partial_matches
+
+
+_school_names_by_type: dict[str, list[tuple[str, str]]] = {}
+_school_names_loading = False
+
+
+def collect_school_names_for_type(
+    school_type: str, frames: dict[str, pd.DataFrame]
+) -> list[tuple[str, str]]:
+    """1つの学校種別の表から (学校名, 学校種別) の一意な一覧を作る。"""
+    schools: list[tuple[str, str]] = []
+    seen = set()
+    for df in frames.values():
+        if "学校名" not in df.columns:
+            continue
+        for raw_school_name in df["学校名"].dropna().unique():
+            school_name = str(raw_school_name).strip()
+            if school_name and school_name not in seen:
+                seen.add(school_name)
+                schools.append((school_name, school_type))
+    return sorted(schools)
+
+
+def collect_school_names(
+    tables_by_type: dict[str, tuple[dict[str, pd.DataFrame], dict[str, bool]]],
+) -> list[tuple[str, str]]:
+    """AJLの表から (学校名, 学校種別) の一意な一覧を作る。"""
+    schools: list[tuple[str, str]] = []
+    for school_type in SCHOOL_TYPES:
+        frames, _ = tables_by_type.get(school_type, ({}, {}))
+        schools.extend(collect_school_names_for_type(school_type, frames))
+    return sorted(schools)
+
+
+def update_school_names_cache(
+    school_type: str, frames: dict[str, pd.DataFrame]
+) -> None:
+    """取得済みの表で学校一覧キャッシュの該当種別を更新する。
+
+    fetch_school_rank_tables が成功するたびに呼ばれるので、ランキング系
+    コマンドの実行がそのままキャッシュの更新になる。
+    """
+    schools = collect_school_names_for_type(school_type, frames)
+    if schools:
+        _school_names_by_type[school_type] = schools
+
+
+def get_cached_school_names() -> list[tuple[str, str]]:
+    """キャッシュ済みの学校一覧を返す（取得はしない）。"""
+    schools = [
+        school
+        for school_type in SCHOOL_TYPES
+        for school in _school_names_by_type.get(school_type, [])
+    ]
+    return sorted(schools)
+
+
+def load_all_school_names() -> list[tuple[str, str]]:
+    """AJL全校の一覧を返す。
+
+    通常はキャッシュ（起動時の先読みとランキング取得時の更新）を返す。
+    キャッシュが空の場合のみ、その場で取得する。
+    """
+    cached = get_cached_school_names()
+    if cached:
+        return cached
+    try:
+        for school_type in SCHOOL_TYPES:
+            fetch_school_rank_tables(school_type)
+    except Exception as e:
+        print(f"学校一覧の取得に失敗しました: {e}")
+    return get_cached_school_names()
+
+
+def ensure_school_names_loading() -> None:
+    """学校一覧の取得が走っていなければ、別スレッドで開始する。"""
+    global _school_names_loading
+    if _school_names_loading or get_cached_school_names():
+        return
+    _school_names_loading = True
+
+    def _load() -> None:
+        global _school_names_loading
+        try:
+            load_all_school_names()
+        finally:
+            _school_names_loading = False
+
+    threading.Thread(target=_load, daemon=True).start()
+
+
+def get_school_names_for_autocomplete() -> list[tuple[str, str]]:
+    """autocomplete 用の学校一覧。取得待ちでブロックしない。
+
+    キャッシュがあればそれを返し、無ければ裏で取得を始めて空を返す
+    （次の入力でキャッシュから候補が出る）。
+    """
+    cached = get_cached_school_names()
+    if cached:
+        return cached
+    ensure_school_names_loading()
+    return []
+
+
+def filter_school_choices(
+    schools: list[tuple[str, str]], current: str, limit: int = 25
+) -> list[tuple[str, str]]:
+    """入力中の文字列で学校候補を絞り込む（略称でも検索できる）。"""
+    query = (current or "").strip()
+    if not query:
+        return schools[:limit]
+    query_lower = query.lower()
+    matched = []
+    for school_name, school_type in schools:
+        if any(
+            query_lower in text.lower() for text in school_search_texts(school_name)
+        ):
+            matched.append((school_name, school_type))
+            if len(matched) >= limit:
+                break
+    return matched
 
 
 def school_image_filename(school_name: str, school_type: str, contest_type: str) -> str:
@@ -1152,6 +1339,10 @@ class SchoolRank(commands.Cog):
     def cog_unload(self):
         self.check_school_rank_loop.cancel()
 
+    async def cog_load(self) -> None:
+        # 起動時に学校一覧を先読みし、autocomplete のコールドスタートを防ぐ
+        await asyncio.to_thread(load_all_school_names)
+
     async def get_school_rank_data(
         self,
         school_name: str,
@@ -1291,6 +1482,18 @@ class SchoolRank(commands.Cog):
             print(f"An unexpected error occurred: {e}")
             await interaction.followup.send("予期せぬエラーが発生しました。")
 
+    async def school_name_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        schools = get_school_names_for_autocomplete()
+        return [
+            app_commands.Choice(
+                name=format_school_label(school_name, school_type),
+                value=school_name,
+            )
+            for school_name, school_type in filter_school_choices(schools, current)
+        ]
+
     @app_commands.command(name="school_set", description="このサーバーの学校名を設定します。")
     @app_commands.choices(
         school_type=[
@@ -1298,7 +1501,8 @@ class SchoolRank(commands.Cog):
             app_commands.Choice(name="高校", value="high"),
         ]
     )
-    @can_manage_school_settings()
+    @app_commands.autocomplete(school_name=school_name_autocomplete)
+    @can_manage_bot_settings()
     async def school_set(
         self,
         interaction: discord.Interaction,
@@ -1309,7 +1513,8 @@ class SchoolRank(commands.Cog):
             await interaction.response.send_message("このコマンドはサーバー内で実行してください。")
             return
 
-        school_type = normalize_school_type(school_type)
+        # 学校名の末尾（〜高等学校／〜中学校）から種別が分かる場合はそちらを優先する
+        school_type = infer_school_type(school_name, school_type)
         set_school_for_guild(interaction.guild_id, school_name, school_type)
         embed = discord.Embed(
             title="設定完了",
@@ -1323,9 +1528,9 @@ class SchoolRank(commands.Cog):
 
     @app_commands.command(
         name="school_unset",
-        description="このサーバーの学校名設定を削除し、デフォルトに戻します。",
+        description="このサーバーの学校名設定を削除します（未設定になります）。",
     )
-    @can_manage_school_settings()
+    @can_manage_bot_settings()
     async def school_unset(self, interaction: discord.Interaction):
         if interaction.guild_id is None:
             await interaction.response.send_message("このコマンドはサーバー内で実行してください。")
@@ -1335,9 +1540,8 @@ class SchoolRank(commands.Cog):
         embed = discord.Embed(
             title="設定解除",
             description=(
-                "このサーバーの学校設定を削除しました。"
-                f"デフォルトは "
-                f"{format_school_label(DEFAULT_SCHOOL_NAME, DEFAULT_SCHOOL_TYPE)}です。"
+                "このサーバーの学校設定を削除しました（未設定になりました）。"
+                "学校順位などを使うには /setup または /school_set で学校を設定してください。"
             ),
             color=discord.Color.green(),
         )
@@ -1359,18 +1563,14 @@ class SchoolRank(commands.Cog):
             await self.search_and_send_school_rank(interaction, school_name.strip())
             return
 
-        await self.send_school_rank(
-            interaction,
-            get_school_name_for_guild(interaction.guild_id),
-            get_school_type_for_guild(interaction.guild_id),
-        )
+        school = get_school_for_guild(interaction.guild_id)
+        if school is None:
+            await interaction.response.send_message(
+                SCHOOL_NOT_SET_MESSAGE, ephemeral=True
+            )
+            return
 
-    @app_commands.command(
-        name="tsukuba_rank",
-        description="現在のAJLの筑波大学附属中学校の順位を表示します。",
-    )
-    async def tsukuba_rank(self, interaction: discord.Interaction):
-        await self.send_school_rank(interaction, DEFAULT_SCHOOL_NAME, DEFAULT_SCHOOL_TYPE)
+        await self.send_school_rank(interaction, school[0], school[1])
 
     @tasks.loop(minutes=15)
     async def check_school_rank_loop(self):
@@ -1379,17 +1579,11 @@ class SchoolRank(commands.Cog):
             history = load_school_rank_history()
             target_guilds = []
             for guild_id, guild_settings in iter_guild_settings():
-                channel_id = guild_settings.get("school_rank_channel_id") or guild_settings.get(
-                    "tsukuba_rank_channel_id"
-                )
-                if channel_id:
+                channel_id = guild_settings.get("school_rank_channel_id")
+                school = get_school_for_guild(guild_id)
+                if channel_id and school is not None:
                     target_guilds.append(
-                        (
-                            guild_id,
-                            str(channel_id),
-                            get_school_name_for_guild(guild_id),
-                            get_school_type_for_guild(guild_id),
-                        )
+                        (guild_id, str(channel_id), school[0], school[1])
                     )
 
             tables_by_type = {}
@@ -1462,7 +1656,7 @@ class SchoolRank(commands.Cog):
         name="school_rank_set_ch",
         description="学校順位通知チャンネルを設定します。",
     )
-    @can_manage_school_settings()
+    @can_manage_bot_settings()
     async def school_rank_set_channel(
         self, interaction: discord.Interaction, channel: discord.TextChannel
     ):
@@ -1473,14 +1667,20 @@ class SchoolRank(commands.Cog):
         set_channel_id_for_guild(
             interaction.guild_id, "school_rank_channel_id", channel.id
         )
-        school_name = get_school_name_for_guild(interaction.guild_id)
-        school_type = get_school_type_for_guild(interaction.guild_id)
+        school = get_school_for_guild(interaction.guild_id)
+        if school is None:
+            description = (
+                f"順位通知チャンネルを {channel.mention} に設定しました。"
+                "学校が未設定のため、/setup または /school_set で学校を設定するまで通知は行われません。"
+            )
+        else:
+            description = (
+                f"{format_school_label(school[0], school[1])}"
+                f"の順位通知チャンネルを {channel.mention} に設定しました。"
+            )
         embed = discord.Embed(
             title="設定完了",
-            description=(
-                f"{format_school_label(school_name, school_type)}"
-                f"の順位通知チャンネルを {channel.mention} に設定しました。"
-            ),
+            description=description,
             color=discord.Color.green(),
         )
         await interaction.response.send_message(embed=embed)
@@ -1489,14 +1689,14 @@ class SchoolRank(commands.Cog):
         name="school_rank_unset_ch",
         description="学校順位通知チャンネルを解除します。",
     )
-    @can_manage_school_settings()
+    @can_manage_bot_settings()
     async def school_rank_unset_channel(self, interaction: discord.Interaction):
         if interaction.guild_id is None:
             await interaction.response.send_message("このコマンドはサーバー内で実行してください。")
             return
 
         removed = unset_channel_id_for_guild(
-            interaction.guild_id, "school_rank_channel_id", "tsukuba_rank_channel_id"
+            interaction.guild_id, "school_rank_channel_id"
         )
         description = (
             "学校順位通知チャンネルを解除しました。"
@@ -1509,25 +1709,6 @@ class SchoolRank(commands.Cog):
             color=discord.Color.green() if removed else discord.Color.blue(),
         )
         await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(
-        name="tsukuba_rank---set_ch",
-        description="筑波大学附属中学校の順位通知チャンネルを設定します。",
-    )
-    @can_manage_school_settings()
-    async def tsukuba_rank_set_channel(
-        self, interaction: discord.Interaction, channel: discord.TextChannel
-    ):
-        await self.school_rank_set_channel.callback(self, interaction, channel)
-
-    @app_commands.command(
-        name="tsukuba_rank---unset_ch",
-        description="筑波大学附属中学校の順位通知チャンネルを解除します。",
-    )
-    @can_manage_school_settings()
-    async def tsukuba_rank_unset_channel(self, interaction: discord.Interaction):
-        await self.school_rank_unset_channel.callback(self, interaction)
-
 
 async def setup(bot):
     await bot.add_cog(SchoolRank(bot))
