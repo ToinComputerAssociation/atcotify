@@ -1,10 +1,10 @@
-from dataclasses import dataclass
 import hashlib
+import time
+import zipfile
+from dataclasses import dataclass
 from io import BytesIO, StringIO
 from pathlib import Path
-import time
 from typing import Any
-import zipfile
 
 import discord
 import pandas as pd
@@ -120,17 +120,78 @@ def school_key(school_name: str) -> str:
     return name
 
 
+# 設置者を落としても県がすぐ分かる残りの名前（県庁所在地や全国的に
+# 知られた地名）。県名・市名を含むものは別途判定する。ここにない
+# 学校固有の名前や地元だけの地名は、落とすと県が分からなくなるので
+# 設置者を残す。
+FAMOUS_PLACE_REMAINDERS = frozenset(
+    {
+        "前橋南", "宇都宮工業", "浜松工業", "浜松西", "別府翔青", "春日部",
+        "厚木", "茨木", "佐野", "多治見工業", "佐倉", "加茂川", "王子桜",
+        "両国", "大島", "新宿山吹",
+    }
+)
+
+
+def _school_name_part(name: str) -> str:
+    """学校種別の接尾辞を除いた、学校名の本体部分を返す。"""
+    for suffix in ("高等学校附属中学校", "高等専門学校", "中等教育学校", "高等学校", "中学校"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def normalize_school_name(school_name: str) -> str:
+    """設置者 prefix（県立・市立・学校法人など）を落とした名前にする。
+
+    辞書漏れの学校をルール変換するときの前処理。辞書にある学校には使わない。
+    県立などを落とすのは、残りの名前に県名・市名が含まれるか、残りが
+    見てすぐ県の分かる有名な地名のときだけ。それ以外（学校固有の名前や
+    地元だけの地名）は、落とすと県が分からなくなるので設置者を残す。
+    """
+    name = school_name.strip()
+    if name.startswith("学校法人"):
+        rest = name[len("学校法人"):]
+        # 法人名と学校名が同じ語を繰り返す形（茗溪学園茗溪学園…）は1つにする
+        name = rest
+        for unit_len in range(1, len(rest) // 2 + 1):
+            unit = rest[:unit_len]
+            if rest.startswith(unit * 2):
+                name = rest[unit_len:]
+                break
+    for marker in ("県立", "府立", "都立", "道立", "市立", "区立"):
+        idx = name.find(marker)
+        if 0 < idx <= 8:
+            stripped = name[idx + len(marker):]
+            # 落とした結果が接尾辞だけになる場合は落とさない（静岡市立高等学校など）
+            if stripped in ("", "中学校", "高等学校", "高等専門学校"):
+                return name
+            region = name[:idx]
+            part = _school_name_part(stripped)
+            # 残りに県名・市名が含まれていれば落とす（富山県立富山中部→富山中部）
+            if region and region in part:
+                return stripped
+            # 残りが見てすぐ県の分かる有名な地名なら落とす
+            if part in FAMOUS_PLACE_REMAINDERS:
+                return stripped
+            return name
+    return name
+
+
 def abbreviate_school_name(school_name: Any) -> Any:
     if isinstance(school_name, str):
         abbreviation = school_abbreviations.get(school_key(school_name))
         if isinstance(abbreviation, str) and abbreviation.strip():
             return abbreviation
-        if school_name.endswith("高等専門学校"):
-            return school_name[:-6] + "高専"
-        if school_name.endswith("高等学校"):
-            return school_name[:-4] + "高校"
-        if school_name.endswith("中学校"):
-            return school_name[:-3] + "中学"
+        name = normalize_school_name(school_name)
+        if name.endswith("高等学校附属中学校"):
+            return name[:-9] + "中学"
+        if name.endswith("高等専門学校"):
+            return name[:-6] + "高専"
+        if name.endswith("高等学校"):
+            return name[:-4] + "高校"
+        if name.endswith("中学校"):
+            return name[:-3] + "中学"
     return school_name
 
 
