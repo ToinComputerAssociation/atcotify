@@ -1,5 +1,7 @@
 import pandas as pd
+import pytest
 
+import cogs.school_rank as school_rank
 from cogs.school_rank import collect_school_names, filter_school_choices
 
 SCHOOLS = [
@@ -43,3 +45,42 @@ def test_filter_by_abbreviation():
         ("筑波大学附属中学校", "junior_high"),
         ("筑波大学附属高等学校", "high"),
     ]
+
+
+@pytest.fixture(autouse=True)
+def reset_school_names_cache(monkeypatch):
+    monkeypatch.setattr(school_rank, "_school_names_by_type", {})
+
+
+def test_update_school_names_cache_and_get_cached():
+    junior = pd.DataFrame(
+        {"学校名": ["筑波大学附属中学校", "開成中学校", "筑波大学附属中学校"]}
+    )
+    high = pd.DataFrame({"学校名": ["筑波大学附属高等学校", "開成高等学校"]})
+    school_rank.update_school_names_cache("junior_high", {"1年": junior})
+    school_rank.update_school_names_cache("high", {"1年": high})
+    assert school_rank.get_cached_school_names() == sorted(SCHOOLS)
+
+
+def test_autocomplete_uses_cache_without_fetching(monkeypatch):
+    def fail_fetch(school_type):
+        raise AssertionError("autocomplete から取得してはいけない")
+
+    monkeypatch.setattr(school_rank, "fetch_school_rank_tables", fail_fetch)
+    school_rank.update_school_names_cache(
+        "high", {"1年": pd.DataFrame({"学校名": ["開成高等学校"]})}
+    )
+    assert school_rank.get_school_names_for_autocomplete() == [
+        ("開成高等学校", "high")
+    ]
+
+
+def test_load_all_school_names_prefers_cache(monkeypatch):
+    def fail_fetch(school_type):
+        raise AssertionError("キャッシュがあるのに取得してはいけない")
+
+    monkeypatch.setattr(school_rank, "fetch_school_rank_tables", fail_fetch)
+    school_rank.update_school_names_cache(
+        "high", {"1年": pd.DataFrame({"学校名": ["開成高等学校"]})}
+    )
+    assert school_rank.load_all_school_names() == [("開成高等学校", "high")]

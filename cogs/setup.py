@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.permission_checks import can_manage_bot_settings
-from cogs.school_rank import filter_school_choices, load_all_school_names
+from cogs.school_rank import filter_school_choices, get_school_names_for_autocomplete
 from cogs.school_settings import (
     DEFAULT_SCHOOL_TYPE,
     format_school_label,
@@ -62,7 +62,7 @@ class Setup(commands.Cog):
     async def setup_school_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        schools = load_all_school_names()
+        schools = get_school_names_for_autocomplete()
         return [
             app_commands.Choice(
                 name=format_school_label(school_name, school_type),

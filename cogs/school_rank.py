@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -327,6 +329,7 @@ def fetch_school_rank_tables(
         df = pd.read_html(StringIO(response.text), encoding="utf-8")[0]
         frames[contest_type] = df[df["学校名"] != "学校名"]
 
+    update_school_names_cache(school_type, frames)
     return frames, html_changed
 
 
@@ -404,7 +407,25 @@ def find_matching_schools(
     return exact_matches or partial_matches
 
 
-_school_list_cache: dict[str, Any] = {"expires": 0.0, "schools": []}
+_school_names_by_type: dict[str, list[tuple[str, str]]] = {}
+_school_names_loading = False
+
+
+def collect_school_names_for_type(
+    school_type: str, frames: dict[str, pd.DataFrame]
+) -> list[tuple[str, str]]:
+    """1つの学校種別の表から (学校名, 学校種別) の一意な一覧を作る。"""
+    schools: list[tuple[str, str]] = []
+    seen = set()
+    for df in frames.values():
+        if "学校名" not in df.columns:
+            continue
+        for raw_school_name in df["学校名"].dropna().unique():
+            school_name = str(raw_school_name).strip()
+            if school_name and school_name not in seen:
+                seen.add(school_name)
+                schools.append((school_name, school_type))
+    return sorted(schools)
 
 
 def collect_school_names(
@@ -412,39 +433,80 @@ def collect_school_names(
 ) -> list[tuple[str, str]]:
     """AJLの表から (学校名, 学校種別) の一意な一覧を作る。"""
     schools: list[tuple[str, str]] = []
-    seen = set()
     for school_type in SCHOOL_TYPES:
         frames, _ = tables_by_type.get(school_type, ({}, {}))
-        for df in frames.values():
-            if "学校名" not in df.columns:
-                continue
-            for raw_school_name in df["学校名"].dropna().unique():
-                school_name = str(raw_school_name).strip()
-                key = (school_name, school_type)
-                if school_name and key not in seen:
-                    seen.add(key)
-                    schools.append(key)
+        schools.extend(collect_school_names_for_type(school_type, frames))
+    return sorted(schools)
+
+
+def update_school_names_cache(
+    school_type: str, frames: dict[str, pd.DataFrame]
+) -> None:
+    """取得済みの表で学校一覧キャッシュの該当種別を更新する。
+
+    fetch_school_rank_tables が成功するたびに呼ばれるので、ランキング系
+    コマンドの実行がそのままキャッシュの更新になる。
+    """
+    schools = collect_school_names_for_type(school_type, frames)
+    if schools:
+        _school_names_by_type[school_type] = schools
+
+
+def get_cached_school_names() -> list[tuple[str, str]]:
+    """キャッシュ済みの学校一覧を返す（取得はしない）。"""
+    schools = [
+        school
+        for school_type in SCHOOL_TYPES
+        for school in _school_names_by_type.get(school_type, [])
+    ]
     return sorted(schools)
 
 
 def load_all_school_names() -> list[tuple[str, str]]:
-    """AJL全校の一覧を返す（1時間キャッシュ。取得失敗時は前回値か空）。"""
-    now = time.time()
-    if _school_list_cache["schools"] and now < _school_list_cache["expires"]:
-        return _school_list_cache["schools"]
+    """AJL全校の一覧を返す。
+
+    通常はキャッシュ（起動時の先読みとランキング取得時の更新）を返す。
+    キャッシュが空の場合のみ、その場で取得する。
+    """
+    cached = get_cached_school_names()
+    if cached:
+        return cached
     try:
-        tables_by_type = {
-            school_type: fetch_school_rank_tables(school_type)
-            for school_type in SCHOOL_TYPES
-        }
-        schools = collect_school_names(tables_by_type)
+        for school_type in SCHOOL_TYPES:
+            fetch_school_rank_tables(school_type)
     except Exception as e:
         print(f"学校一覧の取得に失敗しました: {e}")
-        return _school_list_cache["schools"]
-    if schools:
-        _school_list_cache["schools"] = schools
-        _school_list_cache["expires"] = now + 3600
-    return schools
+    return get_cached_school_names()
+
+
+def ensure_school_names_loading() -> None:
+    """学校一覧の取得が走っていなければ、別スレッドで開始する。"""
+    global _school_names_loading
+    if _school_names_loading or get_cached_school_names():
+        return
+    _school_names_loading = True
+
+    def _load() -> None:
+        global _school_names_loading
+        try:
+            load_all_school_names()
+        finally:
+            _school_names_loading = False
+
+    threading.Thread(target=_load, daemon=True).start()
+
+
+def get_school_names_for_autocomplete() -> list[tuple[str, str]]:
+    """autocomplete 用の学校一覧。取得待ちでブロックしない。
+
+    キャッシュがあればそれを返し、無ければ裏で取得を始めて空を返す
+    （次の入力でキャッシュから候補が出る）。
+    """
+    cached = get_cached_school_names()
+    if cached:
+        return cached
+    ensure_school_names_loading()
+    return []
 
 
 def filter_school_choices(
@@ -1277,6 +1339,10 @@ class SchoolRank(commands.Cog):
     def cog_unload(self):
         self.check_school_rank_loop.cancel()
 
+    async def cog_load(self) -> None:
+        # 起動時に学校一覧を先読みし、autocomplete のコールドスタートを防ぐ
+        await asyncio.to_thread(load_all_school_names)
+
     async def get_school_rank_data(
         self,
         school_name: str,
@@ -1419,7 +1485,7 @@ class SchoolRank(commands.Cog):
     async def school_name_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
-        schools = load_all_school_names()
+        schools = get_school_names_for_autocomplete()
         return [
             app_commands.Choice(
                 name=format_school_label(school_name, school_type),
