@@ -14,17 +14,6 @@ import requests
 import yaml
 from discord import app_commands
 from discord.ext import commands, tasks
-
-from cogs.permission_checks import (
-    can_manage_bot_settings,
-    ensure_can_manage_bot_settings,
-)
-from cogs.delivery_state import (
-    KIND_RESULT_SENT,
-    contest_key,
-    get_shared_store,
-)
-from cogs.time_utils import now_jst_naive
 from google.oauth2.service_account import Credentials
 from pdf2image import convert_from_path
 from pdf2image.exceptions import (
@@ -34,6 +23,16 @@ from pdf2image.exceptions import (
 )
 from PIL import Image
 
+from cogs.delivery_state import (
+    KIND_RESULT_SENT,
+    contest_key,
+    get_shared_store,
+)
+from cogs.permission_checks import (
+    can_manage_bot_settings,
+    ensure_can_manage_bot_settings,
+)
+from cogs.time_utils import now_jst_naive
 from env.config import Config
 
 config = Config()
@@ -61,7 +60,7 @@ class Contest_result(commands.Cog):
     def load_results_config(self):
         """結果送信チャンネル設定をYAMLファイルから読み込む"""
         if os.path.exists(RESULTS_CONFIG_FILE):
-            with open(RESULTS_CONFIG_FILE, "r", encoding="utf-8") as f:
+            with open(RESULTS_CONFIG_FILE, encoding="utf-8") as f:
                 config = yaml.safe_load(f)
                 if config is None:
                     return {}
@@ -78,7 +77,7 @@ class Contest_result(commands.Cog):
     def load_contests(self):
         """コンテスト情報をYAMLファイルから読み込む"""
         if os.path.exists(CONTESTS_FILE):
-            with open(CONTESTS_FILE, "r", encoding="utf-8") as f:
+            with open(CONTESTS_FILE, encoding="utf-8") as f:
                 contests = yaml.safe_load(f)
                 if contests is None:
                     return []

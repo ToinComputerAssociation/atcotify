@@ -1,4 +1,3 @@
-import asyncio
 import datetime
 import os
 
@@ -6,17 +5,16 @@ import discord
 import yaml
 from discord import app_commands
 from discord.ext import commands, tasks
-from discord.ui import Button, ChannelSelect, Select, View
+from discord.ui import Button, ChannelSelect, View
 
-from .contest_data import ContestData  # ContestData Cog をインポート
-from cogs.permission_checks import (
-    can_manage_bot_settings,
-    ensure_can_manage_bot_settings,
-)
 from cogs.delivery_state import (
     KIND_THREADS_CREATED,
     contest_key,
     get_shared_store,
+)
+from cogs.permission_checks import (
+    can_manage_bot_settings,
+    ensure_can_manage_bot_settings,
 )
 from cogs.time_utils import now_jst_naive
 
@@ -34,7 +32,7 @@ class Threads(commands.Cog):
     def load_threads_config(self):
         """スレッド設定をYAMLファイルから読み込む"""
         if os.path.exists(THREADS_FILE):
-            with open(THREADS_FILE, "r", encoding="utf-8") as f:
+            with open(THREADS_FILE, encoding="utf-8") as f:
                 config = yaml.safe_load(f)
                 return config if config is not None else {}
         return {}

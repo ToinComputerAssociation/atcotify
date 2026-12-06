@@ -23,6 +23,25 @@ dependencies = [
 pythonpath = ["."]
 testpaths = ["tests"]
 
+[tool.ruff.lint]
+# CI基準線（2026-11-18導入）：まず「今日のコードでクリーンに通る最大の集合」を
+# 強制し、直した分だけ広げていく。見送ったルール群と理由:
+# - BLE: blind except が26箇所。箇所ごとに例外を絞ってから有効化する
+# - ASYNC: async内の同期的処理が残存（autocomplete経由のタイムアウト無し
+#   AJL fetch を含む）。コード側を直してから有効化する
+# - C4 / SIM / TRY / PLR: 各数箇所ずつ違反あり。掃除してから有効化する
+# - D (pydocstyle): 下の convention 設定のみで、ルール自体は未強制
+select = ["E", "F", "I", "UP", "B"]
+# E501: 行長は強制しない（日本語文字列・URLで長い行が常態化しているため）
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# F811: reminder_time_select_callback が同一クラス内に二重定義され、
+# 前の定義が死んでいる。死んだ定義の削除は別コミットで行う
+"cogs/reminder.py" = ["F811"]
+# B007: ループ変数 rank が未使用。_rank への改名は別コミットで行う
+"cogs/school_student_rank.py" = ["B007"]
+
 [tool.ruff.lint.pydocstyle]
 # docstringをgoogle styleにする
 convention = "google"

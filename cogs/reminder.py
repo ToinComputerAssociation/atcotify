@@ -1,7 +1,6 @@
 import datetime
 import os
 import traceback
-from typing import Dict, List
 
 import discord
 import yaml
@@ -15,7 +14,6 @@ from cogs.permission_checks import (
 )
 from cogs.time_utils import jst_timestamp, now_jst_naive
 from env.config import Config
-
 
 # TODO: 全てのメッセージをembedに
 # TODO: ABCをスケジュール(Discordの機能)化←いる？
@@ -200,17 +198,17 @@ class Reminder(commands.Cog):
             print(f"コンテスト情報の取得中にエラーが発生しました: {e}")
             traceback.print_exc()
 
-    def load_reminders(self) -> Dict:
+    def load_reminders(self) -> dict:
         """リマインダー設定をYAMLファイルから読み込む"""
         if os.path.exists(REMINDERS_FILE):
-            with open(REMINDERS_FILE, "r", encoding="utf-8") as f:
+            with open(REMINDERS_FILE, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 if data is None:  # yaml.safe_load() が None を返した場合の処理を追加
                     return {}
                 return data
         return {}
 
-    def save_reminders(self, reminders: Dict):
+    def save_reminders(self, reminders: dict):
         """リマインダー設定をYAMLファイルに保存する"""
         with open(REMINDERS_FILE, "w", encoding="utf-8") as f:
             yaml.dump(
@@ -228,7 +226,7 @@ class Reminder(commands.Cog):
     async def send_reminder(
         self,
         guild_id: int,
-        contest: Dict,
+        contest: dict,
         reminder_time: int,
     ):
         """リマインダーを送信する"""
@@ -615,7 +613,7 @@ class ContestTypeSettingsView(View):
             )
             self.cog.save_reminders(self.cog.reminders)
 
-    def update_reminder_config(self, reminder_times: List[int]):
+    def update_reminder_config(self, reminder_times: list[int]):
         """リマインダー設定を更新する (setで管理)"""
         unique_reminder_times = set()  # setで重複を排除
         reminder_data = []  # 新しい reminder_data を作成
@@ -734,7 +732,7 @@ class CustomTimeModal(discord.ui.Modal, title="カスタム通知時間設定"):
             print(f"カスタム通知時間設定中にエラーが発生しました: {e}")
             traceback.print_exc()
 
-    def update_reminder_config(self, times: List[int]):
+    def update_reminder_config(self, times: list[int]):
         """カスタム時間設定を保存する (setで管理)"""
         unique_reminder_times = set()  # setで重複を排除
         reminder_data = self.cog.reminders.get(self.guild_id, {}).get(
